@@ -11,6 +11,12 @@ const example7 = @embedFile("example7.txt");
 const example8 = @embedFile("example8.txt");
 const example9 = @embedFile("example9.txt");
 const example10 = @embedFile("example10.txt");
+const example11 = @embedFile("example11.txt");
+const example12 = @embedFile("example12.txt");
+const example13 = @embedFile("example13.txt");
+const example14 = @embedFile("example14.txt");
+const example15 = @embedFile("example15.txt");
+const example16 = @embedFile("example16.txt");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -33,6 +39,8 @@ pub fn main(init: std.process.Init) !void {
 
     const answer_p1 = map.countSquares();
     try stdout.print("Part 1: {d}\n", .{answer_p1});
+    const answer_p2 = map.countSquaresRot();
+    try stdout.print("Part 2: {d}\n", .{answer_p2});
     try stdout.flush();
 }
 
@@ -98,6 +106,70 @@ const ForestMap = struct {
         }
         return count;
     }
+
+    fn countSquaresRot(self: ForestMap) u16 {
+        var count: u16 = 0;
+        const width = self.width;
+
+        var it = self.bitset.iterator(.{});
+        while (it.next()) |x| {
+            const xr, const xc = translateCoordinate(x, width);
+            if (xc == width - 1) continue;
+
+            const last_y = lastY(xr, xc, width);
+            // const yyr, const yyc = translateCoordinate(last_y, width);
+            // std.debug.print("x={d} (row={d}, col={d}); y={d} (row={d}, col={d}); width={d}\n", .{ x, xr, xc, last_y, yyr, yyc, width });
+            for (x + 1..last_y + 1) |y| {
+                if (!self.bitset.isSet(y)) continue;
+
+                const yr, const yc = translateCoordinate(y, width);
+                const dr, const dc = .{ yr - xr, yc - xc };
+                const zr, const zc = .{ xr + dc, xc - dr };
+                const wr, const wc = .{ yr + dc, yc - dr };
+
+                if (zr < 0 or zr >= width or zc < 0 or zc >= width or
+                    wr < 0 or wr >= width or wc < 0 or wc >= width) continue;
+
+                const z = translateIndex(zr, zc, width);
+                const w = translateIndex(wr, wc, width);
+                // if (dr < 0) std.debug.print("dr < 0! dr={d}", .{dr});
+                // if (manhattan(xr, xc, yr, yc) != manhattan(xr, xc, zr, zc)) @panic("dist(x, y) != dist(x, z)");
+                // if (manhattan(xr, xc, yr, yc) != manhattan(zr, zc, wr, wc)) @panic("dist(x, y) != dist(z, w)");
+                // if (w < z) @panic("w < z!");
+
+                // x must be the lowest-index corner, so each square is found exactly once
+                if (x >= z) continue;
+
+                if (self.bitset.isSet(z) and self.bitset.isSet(w)) {
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
+    fn lastY(xr: i16, xc: i16, width: u8) usize {
+        const last_row = xr + @min(xc, width - xr - 1);
+        const last_y = last_row * width + (width - 1) - @max(0, last_row - xc);
+        return @intCast(last_y);
+    }
+
+    fn translateCoordinate(index: usize, width: u8) struct { i16, i16 } {
+        const i: i16 = @intCast(index);
+        const row: i16 = @divFloor(i, width);
+        const col: i16 = @mod(i, width);
+        return .{ row, col };
+    }
+
+    fn translateIndex(row: i16, col: i16, width: u8) usize {
+        const r: usize = @intCast(row);
+        const c: usize = @intCast(col);
+        return r * width + c;
+    }
+
+    fn manhattan(r1: i16, c1: i16, r2: i16, c2: i16) u16 {
+        return @abs(r1 - r2) + @abs(c1 - c2);
+    }
 };
 
 test "part 1" {
@@ -121,5 +193,19 @@ fn testPart1(gpa: Allocator, example: []const u8, expected_answer: u8) !void {
 }
 
 test "part 2" {
-    return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    try testPart2(gpa, example1, 1);
+    try testPart2(gpa, example11, 1);
+    try testPart2(gpa, example12, 1);
+    try testPart2(gpa, example13, 1);
+    try testPart2(gpa, example14, 6);
+    try testPart2(gpa, example15, 6);
+    try testPart2(gpa, example4, 5);
+    try testPart2(gpa, example16, 196);
+}
+
+fn testPart2(gpa: Allocator, example: []const u8, expected_answer: u8) !void {
+    var map: ForestMap = try .initBuffer(gpa, example);
+    defer map.deinit(gpa);
+    try std.testing.expectEqual(expected_answer, map.countSquaresRot());
 }
