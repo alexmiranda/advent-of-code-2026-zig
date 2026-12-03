@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const ForestMap = struct {
-    grid: []const u8,
+    bitset: std.DynamicBitSetUnmanaged,
     width: u8,
 
     fn initBuffer(gpa: Allocator, buf: []const u8) !ForestMap {
@@ -46,62 +46,55 @@ const ForestMap = struct {
     }
 
     fn initParse(gpa: Allocator, reader: *Reader) !ForestMap {
-        var out: std.Io.Writer.Allocating = .init(gpa);
-        defer out.deinit();
+        var line = try reader.takeDelimiterExclusive('\n');
+        const width = line.len;
 
-        const width = try reader.streamDelimiter(&out.writer, '\n');
-        try out.ensureTotalCapacityPrecise(width * width);
-        reader.toss(1);
+        var bitset: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, width * width);
+        errdefer bitset.deinit(gpa);
 
-        for (1..width) |_| {
-            try reader.streamExact(&out.writer, width);
-            _ = reader.discard(.limited(1)) catch |err| switch (err) {
+        var slide: usize = 0;
+        for (0..width) |_| {
+            reader.toss(1);
+            for (line) |c| {
+                switch (c) {
+                    '#' => bitset.set(slide),
+                    else => {},
+                }
+                slide += 1;
+            }
+            line = reader.take(width) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => return err,
             };
         }
 
-        return .{ .grid = try out.toOwnedSlice(), .width = @intCast(width) };
+        return .{ .bitset = bitset, .width = @intCast(width) };
     }
 
-    fn deinit(self: ForestMap, gpa: Allocator) void {
-        gpa.free(self.grid);
+    fn deinit(self: *ForestMap, gpa: Allocator) void {
+        self.bitset.deinit(gpa);
     }
 
     fn countSquares(self: ForestMap) u16 {
         var count: u16 = 0;
-        const grid = self.grid;
-        const len = self.grid.len;
+        var it = self.bitset.iterator(.{});
         const width = self.width;
-        var pos: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, grid[0 .. len - width - 1], pos, '#')) |tl| {
+        while (it.next()) |tl| {
+            const row = tl / width;
             const col = tl % width;
-            if (col == width - 1) {
-                pos = tl + 1;
-                continue;
-            }
+            if (col == width - 1) continue;
 
-            pos = tl + 1;
-            while (std.mem.indexOfScalarPos(u8, grid[0 .. tl + width - col], pos, '#')) |tr| {
-                const size = tr - tl;
-                const bl = tl + size * width;
-                const br = bl + size;
-                if (br >= len) {
-                    pos = tr + 1;
-                    continue;
-                }
+            for (tl + 1..tl + width - @max(row, col)) |tr| {
+                if (!self.bitset.isSet(tr)) continue;
+                const sz = tr - tl;
+                const bl = tl + sz * width;
+                const br = bl + sz;
 
-                if (grid[bl] == '#' and grid[br] == '#') {
-                    // std.debug.print("tl={d} tr={d} bl={d} br={d} sz={d}\n", .{ tl, tr, bl, br, size });
+                if (self.bitset.isSet(bl) and self.bitset.isSet(br)) {
+                    // std.debug.print("tl={d} tr={d} bl={d} br={d} sz={d}\n", .{ tl, tr, bl, br, sz });
                     count += 1;
-                    pos = tr + 1;
-                    continue;
                 }
-                pos = tr + 1;
             }
-
-            // reset pos back to the next potential top left
-            pos = tl + 1;
         }
         return count;
     }
