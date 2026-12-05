@@ -1,7 +1,11 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Reader = std.Io.Reader;
+const example = @embedFile("example.txt");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
+    const gpa = init.gpa;
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
     var stdout = &stdout_writer.interface;
@@ -13,12 +17,163 @@ pub fn main(init: std.process.Init) !void {
     };
     defer input_file.close(io);
 
-    try stdout.print("All your {s} are belong to us.\n", .{"codebase"});
+    var buf: [4096]u8 = undefined;
+    var reader = input_file.reader(io, &buf);
+    const barcodes = try parse(gpa, &reader.interface);
+    defer gpa.free(barcodes);
+
+    const answer_p1 = try part1(gpa, barcodes);
+    try stdout.print("Part 1: {d}\n", .{answer_p1});
     try stdout.flush();
 }
 
+const Barcode = packed struct {
+    // store the instructions as 8 nibbles
+    instructions: u32,
+    len: u8,
+    colour_bitset: u8,
+    legible_mask: u8,
+    _: u8 = undefined, // padding
+
+    // maximum allowed instruction len
+    // in the real input this value is 8, which's optimal
+    // in the example: 10, however, the extra two instructions do not affect the result
+    const max_instructions = 8;
+
+    const Colour = enum(u4) {
+        @"?" = 0, // illegible
+        r, // red
+        o, // orange
+        y, // yellow
+        g, // green
+        b, // blue
+        v, // violet
+    };
+
+    const illegible_bit: u8 = @as(u8, 1) << @backingInt(Colour.@"?");
+
+    fn fromSlice(slice: []const u8) Barcode {
+        var len: u8 = 0;
+        var bitset: u8 = 0;
+        var mask: u8 = std.math.maxInt(u8);
+        var nibs: [max_instructions]u4 = @splat(0);
+        for (slice[0..@min(slice.len, max_instructions)]) |c| {
+            const colour = std.meta.stringToEnum(Colour, &[_]u8{c}) orelse std.debug.panic("invalid instruction: {c}", .{c});
+            nibs[len] = @backingInt(colour);
+            bitset |= @as(u8, 1) << @intCast(@backingInt(colour));
+            if (colour == .@"?") mask &= ~(@as(u8, 1) << @intCast(len));
+            len += 1;
+        }
+        return .{
+            .instructions = @bitCast(nibs),
+            .len = len,
+            .colour_bitset = bitset,
+            .legible_mask = mask,
+        };
+    }
+
+    fn reprint(self: Barcode, gpa: Allocator) !u8 {
+        // only illegible instructions
+        if (self.colour_bitset == illegible_bit) return 1;
+
+        const Candidate = struct {
+            pattern: [max_instructions]u8 = @splat(0),
+            prefix_len: u8 = 0,
+
+            const Self = @This();
+
+            fn compare(_: void, lhs: Self, rhs: Self) std.math.Order {
+                return std.math.order(lhs.prefix_len, rhs.prefix_len);
+            }
+        };
+
+        const nibs: [max_instructions]u4 = @bitCast(self.instructions);
+        const instructions = blk: {
+            var vec: @Vector(max_instructions, u8) = @splat(0);
+            inline for (0..max_instructions) |i| vec[i] = nibs[i];
+            break :blk vec;
+        };
+        const known: @Vector(max_instructions, bool) = @bitCast(self.legible_mask);
+
+        var pq: std.PriorityQueue(Candidate, void, Candidate.compare) = .empty;
+        defer pq.deinit(gpa);
+
+        try pq.push(gpa, .{});
+        return while (pq.pop()) |candidate| {
+            // check if the template matches the instructions
+            const tentative = @select(u8, known, candidate.pattern, instructions);
+            if (@reduce(.And, tentative == instructions)) {
+                // found!
+                return candidate.prefix_len;
+            }
+
+            // don't push it
+            if (candidate.prefix_len == self.len) continue;
+
+            var remaining = self.colour_bitset & ~illegible_bit;
+            // std.debug.print("remaining colours: {b:0>7}\n", .{remaining});
+            while (remaining != 0) {
+                const colour_index = @ctz(remaining);
+                // stop early if colour doesn't match the next position and it ain't illegible
+                if (nibs[candidate.prefix_len] != 0 and nibs[candidate.prefix_len] != colour_index) {
+                    remaining &= ~(@as(u8, 1) << @intCast(colour_index));
+                    continue;
+                }
+                var bytes: [max_instructions]u8 = @bitCast(candidate.pattern);
+                bytes[candidate.prefix_len] = colour_index;
+                for (candidate.prefix_len + 1..self.len) |i| {
+                    bytes[i] = bytes[i % (candidate.prefix_len + 1)];
+                }
+                try pq.push(gpa, .{ .pattern = @bitCast(bytes), .prefix_len = candidate.prefix_len + 1 });
+                // const colour: Colour = @fromBackingInt(colour_index);
+                // std.debug.print("colours={b:0>7} index={d} name={s} len={d}\n", .{ remaining, colour_index, @tagName(colour), candidate.prefix_len + 1 });
+                remaining &= ~(@as(u8, 1) << @intCast(colour_index));
+            }
+        } else unreachable;
+    }
+
+    pub fn format(self: Barcode, writer: *std.Io.Writer) !void {
+        const nibs: [max_instructions]u4 = @bitCast(self.instructions);
+        for (nibs[0..self.len]) |nibble| {
+            const colour: Colour = @fromBackingInt(@intCast(nibble));
+            _ = try writer.write(@tagName(colour));
+        }
+        // _ = try writer.print(" [{b:0>7}]", .{self.colour_bitset});
+        // _ = try writer.print(" [{b:0>8}]", .{self.legible_mask});
+    }
+};
+
+fn parse(gpa: Allocator, reader: *Reader) ![]Barcode {
+    var barcodes: std.ArrayList(Barcode) = .empty;
+    defer barcodes.deinit(gpa);
+
+    while (reader.takeDelimiterInclusive('\n')) |line| {
+        const barcode: Barcode = .fromSlice(line[0 .. line.len - 1]);
+        try barcodes.append(gpa, barcode);
+    } else |err| switch (err) {
+        error.EndOfStream => {},
+        else => return err,
+    }
+
+    return barcodes.toOwnedSlice(gpa);
+}
+
+fn part1(gpa: Allocator, barcodes: []Barcode) !u16 {
+    var required_instructions: u16 = 0;
+    for (barcodes) |barcode| {
+        const answer = try barcode.reprint(gpa);
+        // std.debug.print("barcode={f} required={d}\n", .{ barcode, answer });
+        required_instructions += answer;
+    }
+    return required_instructions;
+}
+
 test "part 1" {
-    return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var reader: Reader = .fixed(example);
+    const barcodes = try parse(gpa, &reader);
+    defer gpa.free(barcodes);
+    try std.testing.expectEqual(16, part1(gpa, barcodes));
 }
 
 test "part 2" {
