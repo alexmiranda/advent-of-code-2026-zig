@@ -1,7 +1,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
-const example = @embedFile("example.txt");
+const example1 = @embedFile("example1.txt");
+const example2 = @embedFile("example2.txt");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -24,8 +25,24 @@ pub fn main(init: std.process.Init) !void {
 
     const answer_p1 = try part1(gpa, barcodes);
     try stdout.print("Part 1: {d}\n", .{answer_p1});
+
+    const giant_barcode: GiantBarcode = try .initChunks(gpa, barcodes);
+    defer giant_barcode.deinit(gpa);
+    const answer_p2 = try giant_barcode.reprint(gpa);
+    try stdout.print("Part 2: {d}\n", .{answer_p2});
+
     try stdout.flush();
 }
+
+const Colour = enum(u4) {
+    @"?" = 0, // illegible
+    r, // red
+    o, // orange
+    y, // yellow
+    g, // green
+    b, // blue
+    v, // violet
+};
 
 const Barcode = packed struct {
     // store the instructions as 8 nibbles
@@ -39,16 +56,6 @@ const Barcode = packed struct {
     // in the real input this value is 8, which's optimal
     // in the example: 10, however, the extra two instructions do not affect the result
     const max_instructions = 8;
-
-    const Colour = enum(u4) {
-        @"?" = 0, // illegible
-        r, // red
-        o, // orange
-        y, // yellow
-        g, // green
-        b, // blue
-        v, // violet
-    };
 
     const illegible_bit: u8 = @as(u8, 1) << @backingInt(Colour.@"?");
 
@@ -143,6 +150,71 @@ const Barcode = packed struct {
     }
 };
 
+const GiantBarcode = struct {
+    instructions: []Colour,
+
+    fn initSlice(gpa: Allocator, content: []const u8) !GiantBarcode {
+        var instructions: std.ArrayList(Colour) = try .initCapacity(gpa, content.len);
+        defer instructions.deinit(gpa);
+
+        for (content) |c| switch (c) {
+            '\n' => {},
+            else => {
+                const colour = std.meta.stringToEnum(Colour, &[_]u8{c}) orelse std.debug.panic("invalid instruction: {c}", .{c});
+                instructions.appendAssumeCapacity(colour);
+            },
+        };
+
+        return .{ .instructions = try instructions.toOwnedSlice(gpa) };
+    }
+
+    fn initChunks(gpa: Allocator, chunks: []Barcode) !GiantBarcode {
+        var len: u32 = 0;
+        for (chunks) |chunk| len += chunk.len;
+        var instructions = try gpa.alloc(Colour, len);
+        errdefer gpa.free(instructions);
+
+        var slide: u16 = 0;
+        for (chunks) |chunk| {
+            const nibs: [8]Colour = @bitCast(chunk.instructions);
+            @memcpy(instructions[slide .. slide + chunk.len], nibs[0..chunk.len]);
+            slide += chunk.len;
+        }
+
+        return .{ .instructions = instructions };
+    }
+
+    fn deinit(self: GiantBarcode, gpa: Allocator) void {
+        gpa.free(self.instructions);
+    }
+
+    fn reprint(self: GiantBarcode, gpa: Allocator) !usize {
+        const pattern = try gpa.alloc(Colour, self.instructions.len);
+        defer gpa.free(pattern);
+
+        outer: for (1..self.instructions.len + 1) |prefix_len| {
+            // clear candidate pattern
+            @memset(pattern[0..prefix_len], .@"?");
+
+            // checks the instructions against the pattern
+            // and update the pattern as it goes
+            for (self.instructions, 0..) |colour, i| {
+                if (colour == .@"?") continue;
+                const pos = i % prefix_len;
+                if (pattern[pos] == .@"?") {
+                    pattern[pos] = colour;
+                } else if (pattern[pos] != colour) {
+                    continue :outer;
+                }
+            }
+            return prefix_len;
+        }
+
+        // not found, the minimum pattern length is the length of the barcode
+        return self.instructions.len;
+    }
+};
+
 fn parse(gpa: Allocator, reader: *Reader) ![]Barcode {
     var barcodes: std.ArrayList(Barcode) = .empty;
     defer barcodes.deinit(gpa);
@@ -170,12 +242,15 @@ fn part1(gpa: Allocator, barcodes: []Barcode) !u16 {
 
 test "part 1" {
     const gpa = std.testing.allocator;
-    var reader: Reader = .fixed(example);
+    var reader: Reader = .fixed(example1);
     const barcodes = try parse(gpa, &reader);
     defer gpa.free(barcodes);
     try std.testing.expectEqual(16, part1(gpa, barcodes));
 }
 
 test "part 2" {
-    return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var giant_barcode: GiantBarcode = try .initSlice(gpa, example2);
+    defer giant_barcode.deinit(gpa);
+    try std.testing.expectEqual(16, giant_barcode.reprint(gpa));
 }
