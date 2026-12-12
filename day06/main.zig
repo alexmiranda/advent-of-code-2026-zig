@@ -28,13 +28,12 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const Graph = struct {
-    edges: Wiring,
+    edges: std.AutoHashMapUnmanaged(u16, Connection),
 
     const Connection = struct { nodes: [4]u16 = @splat(0), len: u8 = 0 };
-    const Wiring = std.AutoHashMapUnmanaged(u16, Connection);
 
     fn initParse(gpa: Allocator, reader: *Reader) !Graph {
-        var edges: Wiring = .empty;
+        var edges: std.AutoHashMapUnmanaged(u16, Connection) = .empty;
         errdefer edges.deinit(gpa);
 
         var nodes: [4]u16 = undefined;
@@ -42,15 +41,15 @@ const Graph = struct {
         while (reader.takeDelimiterInclusive('\n')) |line| {
             if (line.len <= 1) break;
             var it = std.mem.tokenizeScalar(u8, line[0 .. line.len - 1], '-');
-            const lhs = try std.fmt.parseUnsigned(u16, it.next().?, 10);
+            const lid = try std.fmt.parseUnsigned(u16, it.next().?, 10);
             it.index += 1;
             it.delimiter = ',';
             edges_count = 0;
             while (it.next()) |tok| : (edges_count += 1) {
-                const rhs = try std.fmt.parseUnsigned(u16, tok, 10);
-                try connect(gpa, &edges, lhs, rhs);
-                try connect(gpa, &edges, rhs, lhs);
-                nodes[edges_count] = rhs;
+                const cid = try std.fmt.parseUnsigned(u16, tok, 10);
+                try connect(gpa, &edges, lid, cid);
+                try connect(gpa, &edges, cid, lid);
+                nodes[edges_count] = cid;
             }
         } else |err| switch (err) {
             error.EndOfStream => {},
@@ -65,55 +64,48 @@ const Graph = struct {
     }
 
     fn findCentre(self: *Graph, gpa: Allocator) !u16 {
-        // std.debug.print("size={d} sqrt={d}\n", .{ self.edges.size, std.math.sqrt(self.edges.size) });
-        const grid_size = std.math.sqrt(self.edges.size);
+        var edges = try self.edges.clone(gpa);
+        defer edges.deinit(gpa);
+
+        const grid_size = std.math.sqrt(edges.size);
         var perimeter: std.ArrayList(u16) = try .initCapacity(gpa, grid_size * 4 - 4);
         defer perimeter.deinit(gpa);
 
         // until we are left with only 1 node
-        while (self.edges.count() > 1) {
+        while (edges.count() > 1) {
             perimeter.clearRetainingCapacity();
-            var it = self.edges.iterator();
+            var it = edges.iterator();
             while (it.next()) |entry| {
                 if (entry.value_ptr.len < 4) {
                     perimeter.appendAssumeCapacity(entry.key_ptr.*);
                 }
             }
-            for (perimeter.items) |a| {
-                const v = self.edges.get(a).?;
-                for (v.nodes[0..v.len]) |b| {
-                    try disconnect(gpa, &self.edges, b, a);
+            for (perimeter.items) |lid| {
+                const v = edges.get(lid).?;
+                for (v.nodes[0..v.len]) |cid| {
+                    try disconnect(gpa, &edges, cid, lid);
                 }
-                _ = self.edges.remove(a);
+                _ = edges.remove(lid);
             }
         }
 
-        // var it = self.edges.iterator();
-        // while (it.next()) |entry| {
-        //     std.debug.print("{d}-", .{entry.key_ptr.*});
-        //     for (entry.value_ptr.nodes[0..entry.value_ptr.len]) |node| {
-        //         std.debug.print("{d},", .{node});
-        //     }
-        //     std.debug.print(" [len={d}]\n", .{entry.value_ptr.len});
-        // }
-
-        var key_iterator = self.edges.keyIterator();
+        std.debug.assert(edges.size == 1);
+        var key_iterator = edges.keyIterator();
         return key_iterator.next().?.*;
     }
 
-    fn connect(gpa: Allocator, edges: *Wiring, a: u16, b: u16) !void {
-        const gop = try edges.getOrPut(gpa, a);
+    fn connect(gpa: Allocator, edges: *std.AutoHashMapUnmanaged(u16, Connection), lid: u16, cid: u16) !void {
+        const gop = try edges.getOrPut(gpa, lid);
         if (!gop.found_existing) gop.value_ptr.* = .{};
-        gop.value_ptr.nodes[gop.value_ptr.len] = b;
+        gop.value_ptr.nodes[gop.value_ptr.len] = cid;
         gop.value_ptr.len += 1;
-        // std.debug.print("connecting {d} and {d} [len={d}]\n", .{ a, b, gop.value_ptr.len });
     }
 
-    fn disconnect(gpa: Allocator, edges: *Wiring, a: u16, b: u16) !void {
-        const gop = try edges.getOrPut(gpa, a);
-        if (!gop.found_existing) gop.value_ptr.* = .{};
+    fn disconnect(gpa: Allocator, edges: *std.AutoHashMapUnmanaged(u16, Connection), lid: u16, cid: u16) !void {
+        const gop = try edges.getOrPut(gpa, lid);
+        std.debug.assert(gop.found_existing);
         const index = for (0..gop.value_ptr.len) |i| {
-            if (gop.value_ptr.nodes[i] == b) {
+            if (gop.value_ptr.nodes[i] == cid) {
                 break i;
             }
         } else unreachable;
@@ -122,7 +114,6 @@ const Graph = struct {
             std.mem.swap(u16, &gop.value_ptr.nodes[index], &gop.value_ptr.nodes[gop.value_ptr.len - 1]);
         }
         gop.value_ptr.len -= 1;
-        // std.debug.print("disconnecting {d} and {d} [len={d}]\n", .{ a, b, gop.value_ptr.len });
     }
 };
 
