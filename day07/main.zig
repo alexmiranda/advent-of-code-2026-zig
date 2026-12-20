@@ -6,8 +6,6 @@ const example = @embedFile("example.txt");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
-    const arena_allocator = init.arena;
-    const arena = arena_allocator.allocator();
 
     var stdout_buffer: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writer(io, &stdout_buffer);
@@ -22,8 +20,8 @@ pub fn main(init: std.process.Init) !void {
 
     var buf: [4096]u8 = undefined;
     var reader = input_file.reader(io, &buf);
-    var guide: Guide = try .initParse(arena, &reader.interface);
-    defer guide.deinit(arena);
+    var guide: Guide = try .initParse(gpa, &reader.interface);
+    defer guide.deinit(gpa);
 
     const answer_p1 = (try guide.find(gpa, "SHOVEL")).?;
     try stdout.print("Part 1: {f}\n", .{answer_p1});
@@ -41,50 +39,107 @@ const Point = struct {
 
 const Fact = union(enum) {
     point: Point,
-    offset_point: struct { offset: Point, ref: []const u8 },
+    offset_point: struct { dx: i16, dy: i16, ref: []const u8 },
     halfway_point: struct { a: []const u8, b: []const u8 },
+
+    inline fn at(x: i16, y: i16) Fact {
+        return .{ .point = .{ .x = x, .y = y } };
+    }
+
+    inline fn offset(dx: i16, dy: i16, ref: []const u8) Fact {
+        return .{ .offset_point = .{ .dx = dx, .dy = dy, .ref = ref } };
+    }
+
+    inline fn halfway(a: []const u8, b: []const u8) Fact {
+        return .{ .halfway_point = .{ .a = a, .b = b } };
+    }
 };
 
+const Instruction = struct { name: []const u8, fact: Fact };
+
 const Guide = struct {
-    instructions: std.StringHashMapUnmanaged(Fact),
+    arena: std.heap.ArenaAllocator,
+    facts: []const Fact,
+    index: std.StringHashMapUnmanaged([]const Fact),
 
-    fn initParse(arena: Allocator, reader: *Reader) !Guide {
-        var instructions: std.StringHashMapUnmanaged(Fact) = .empty;
-        errdefer instructions.deinit(arena);
+    fn initParse(gpa: Allocator, reader: *Reader) !Guide {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        errdefer arena.deinit();
 
+        // store instructions as SoA: names and facts are stored separately
+        var instructions: std.MultiArrayList(Instruction) = .empty;
+        defer instructions.deinit(gpa);
+
+        const arena_allocator = arena.allocator();
         while (reader.takeDelimiterInclusive('\n')) |line| {
             // std.debug.print("{s}", .{line});
             var it = std.mem.tokenizeAny(u8, line[0 .. line.len - 1], " ,");
             const loc = it.next() orelse continue;
-            const key = try arena.dupe(u8, loc);
+            const name = try arena_allocator.dupe(u8, loc);
             _ = it.next(); // is
             const tok = it.next().?; // at or between or offset
             if (std.mem.eql(u8, "at", tok)) {
                 const x = try std.fmt.parseUnsigned(i16, it.next().?, 10);
                 const y = try std.fmt.parseUnsigned(i16, it.next().?, 10);
-                try instructions.put(arena, key, .{ .point = .{ .x = x, .y = y } });
+                try instructions.append(gpa, .{ .name = name, .fact = .at(x, y) });
             } else if (std.mem.eql(u8, "between", tok)) {
-                const a = try arena.dupe(u8, it.next().?);
+                const a = try arena_allocator.dupe(u8, it.next().?);
                 _ = it.next(); // and
-                const b = try arena.dupe(u8, it.next().?);
-                try instructions.put(arena, key, .{ .halfway_point = .{ .a = a, .b = b } });
+                const b = try arena_allocator.dupe(u8, it.next().?);
+                try instructions.append(gpa, .{ .name = name, .fact = .halfway(a, b) });
             } else {
-                const x = try std.fmt.parseInt(i16, tok, 10);
-                const y = try std.fmt.parseInt(i16, it.next().?, 10);
+                const dx = try std.fmt.parseInt(i16, tok, 10);
+                const dy = try std.fmt.parseInt(i16, it.next().?, 10);
                 _ = it.next(); // from
-                const ref = try arena.dupe(u8, it.next().?);
-                try instructions.put(arena, key, .{ .offset_point = .{ .offset = .{ .x = x, .y = y }, .ref = ref } });
+                const ref = try arena_allocator.dupe(u8, it.next().?);
+                try instructions.append(gpa, .{ .name = name, .fact = .offset(dx, dy, ref) });
             }
         } else |err| switch (err) {
             error.EndOfStream => {},
             else => return err,
         }
 
-        return .{ .instructions = instructions };
+        // sort the instructions by name
+        const sliced = instructions.slice();
+        instructions.sortUnstable(struct {
+            names: []const []const u8,
+
+            pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
+                return std.mem.order(u8, ctx.names[i], ctx.names[j]) == .lt;
+            }
+        }{ .names = sliced.items(.name) });
+
+        // group instructions by name
+        var index: std.StringHashMapUnmanaged([]const Fact) = .empty;
+        errdefer index.deinit(gpa);
+
+        const facts = try gpa.dupe(Fact, sliced.items(.fact));
+        var prev: usize = 0;
+        var name = sliced.get(0).name;
+        for (1..sliced.len) |i| {
+            const curr = sliced.get(i).name;
+            if (!std.mem.eql(u8, name, curr)) {
+                // std.debug.print("{s} {d}\n", .{ name, i - prev });
+                try index.put(gpa, name, facts[prev..i]);
+                prev = i;
+                name = curr;
+            }
+        }
+
+        // std.debug.print("{s} {d}\n", .{ name, facts.len - prev });
+        try index.put(gpa, name, facts[prev..]);
+
+        return .{
+            .arena = arena,
+            .facts = facts,
+            .index = index,
+        };
     }
 
-    fn deinit(self: *Guide, arena: Allocator) void {
-        self.instructions.deinit(arena);
+    fn deinit(self: *Guide, gpa: Allocator) void {
+        gpa.free(self.facts);
+        self.index.deinit(gpa);
+        self.arena.deinit();
     }
 
     fn find(self: Guide, gpa: Allocator, target: []const u8) !?Point {
@@ -97,8 +152,11 @@ const Guide = struct {
         try stack.append(gpa, target);
         while (stack.items.len > 0) {
             const head = stack.items[stack.items.len - 1];
-            const fact = self.instructions.get(head) orelse std.debug.panic("fact not found: {s}", .{head});
-            switch (fact) {
+            const facts = self.index.get(head) orelse std.debug.panic("fact not found: {s}", .{head});
+            if (facts.len != 1) {
+                std.debug.panic("{s} has {d} entries", .{ head, facts.len });
+            }
+            switch (facts[0]) {
                 .point => |point| {
                     try resolved.put(gpa, head, point);
                     _ = stack.pop();
@@ -109,7 +167,7 @@ const Guide = struct {
                         try stack.append(gpa, ref);
                         continue;
                     };
-                    const dx, const dy = .{ offset_point.offset.x, offset_point.offset.y };
+                    const dx, const dy = .{ offset_point.dx, offset_point.dy };
                     const point: Point = .{ .x = origin.x + dx, .y = origin.y + dy };
                     try resolved.put(gpa, head, point);
                     _ = stack.pop();
@@ -138,13 +196,10 @@ const Guide = struct {
 
 test "part 1" {
     const gpa = std.testing.allocator;
-    var arena_allocator: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_allocator.deinit();
-    const arena = arena_allocator.allocator();
 
     var reader: Reader = .fixed(example);
-    var guide: Guide = try .initParse(arena, &reader);
-    defer guide.deinit(arena);
+    var guide: Guide = try .initParse(gpa, &reader);
+    defer guide.deinit(gpa);
 
     const expected: Point = .{ .x = 10185, .y = 13797 };
     const point = try guide.find(gpa, "SHOVEL");
