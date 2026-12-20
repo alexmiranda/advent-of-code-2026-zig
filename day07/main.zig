@@ -25,6 +25,9 @@ pub fn main(init: std.process.Init) !void {
 
     const answer_p1 = (try guide.find(gpa, "SHOVEL")).?;
     try stdout.print("Part 1: {f}\n", .{answer_p1});
+
+    const answer_p2 = (try guide.find(gpa, "X")).?;
+    try stdout.print("Part 2: {f}\n", .{answer_p2});
     try stdout.flush();
 }
 
@@ -143,54 +146,149 @@ const Guide = struct {
     }
 
     fn find(self: Guide, gpa: Allocator, target: []const u8) !?Point {
-        var resolved: std.StringHashMapUnmanaged(Point) = .empty;
-        defer resolved.deinit(gpa);
+        // assign a dense variable id to every name mentioned anywhere in the instructions.
+        // including offset ref and halfway endpoints because some names appear only as refs and never as a subject
+        var ids: std.StringHashMapUnmanaged(u16) = .empty;
+        defer ids.deinit(gpa);
 
-        var stack: std.ArrayList([]const u8) = .empty;
-        defer stack.deinit(gpa);
-
-        try stack.append(gpa, target);
-        while (stack.items.len > 0) {
-            const head = stack.items[stack.items.len - 1];
-            const facts = self.index.get(head) orelse std.debug.panic("fact not found: {s}", .{head});
-            if (facts.len != 1) {
-                std.debug.panic("{s} has {d} entries", .{ head, facts.len });
-            }
-            switch (facts[0]) {
-                .point => |point| {
-                    try resolved.put(gpa, head, point);
-                    _ = stack.pop();
-                },
-                .offset_point => |offset_point| {
-                    const ref = offset_point.ref;
-                    const origin = resolved.get(ref) orelse {
-                        try stack.append(gpa, ref);
-                        continue;
-                    };
-                    const dx, const dy = .{ offset_point.dx, offset_point.dy };
-                    const point: Point = .{ .x = origin.x + dx, .y = origin.y + dy };
-                    try resolved.put(gpa, head, point);
-                    _ = stack.pop();
-                },
+        var it = self.index.iterator();
+        while (it.next()) |entry| {
+            try ensureId(gpa, &ids, entry.key_ptr.*);
+            for (entry.value_ptr.*) |fact| switch (fact) {
+                .point => {},
+                .offset_point => |offset_point| try ensureId(gpa, &ids, offset_point.ref),
                 .halfway_point => |halfway_point| {
-                    const a, const b = .{ halfway_point.a, halfway_point.b };
-                    const point_a = resolved.get(a) orelse {
-                        try stack.append(gpa, a);
-                        continue;
-                    };
-                    const point_b = resolved.get(b) orelse {
-                        try stack.append(gpa, b);
-                        continue;
-                    };
-                    const x = @divFloor(point_a.x + point_b.x, 2);
-                    const y = @divFloor(point_a.y + point_b.y, 2);
-                    try resolved.put(gpa, head, .{ .x = x, .y = y });
-                    _ = stack.pop();
+                    try ensureId(gpa, &ids, halfway_point.a);
+                    try ensureId(gpa, &ids, halfway_point.b);
                 },
-            }
+            };
         }
 
-        return resolved.get(target);
+        const target_id = ids.get(target) orelse return null;
+
+        // each fact is a linear equation in x and in y, so we solve each axis
+        // independently over the same variable set.
+        const xs = try self.solveAxis(gpa, &ids, .x);
+        defer gpa.free(xs);
+
+        const ys = try self.solveAxis(gpa, &ids, .y);
+        defer gpa.free(ys);
+
+        const x = xs[target_id] orelse return null;
+        const y = ys[target_id] orelse return null;
+        return .{
+            .x = @intFromFloat(@round(x)),
+            .y = @intFromFloat(@round(y)),
+        };
+    }
+
+    fn ensureId(gpa: Allocator, ids: *std.StringHashMapUnmanaged(u16), name: []const u8) !void {
+        const gop = try ids.getOrPut(gpa, name);
+        if (!gop.found_existing) gop.value_ptr.* = @truncate(ids.count() - 1);
+    }
+
+    /// Solve one coordinate axis as a linear system A*x = b.
+    ///
+    /// Each fact contributes one equation (row):
+    ///   point(x,y)              =>  name                = value
+    ///   offset(dx,dy) from ref  =>  name - ref          = delta
+    ///   halfway between a and b =>  2*name - a - b      = 0
+    fn solveAxis(self: Guide, gpa: Allocator, ids: *const std.StringHashMapUnmanaged(u16), axis: enum { x, y }) ![]?f64 {
+        const m = self.facts.len;
+        const n = ids.count() + 1;
+        const cols = n + 1; // n coefficients + rhs
+        const matrix = try gpa.alloc(f64, m * cols);
+        defer gpa.free(matrix);
+        @memset(matrix, 0);
+
+        // emit one equation per original fact
+        var row_index: u16 = 0;
+        var it = self.index.iterator();
+        while (it.next()) |entry| {
+            const name = entry.key_ptr.*;
+            const id = ids.get(name).?;
+            for (entry.value_ptr.*) |fact| {
+                const row = matrix[row_index * cols ..][0..cols];
+                switch (fact) {
+                    .point => |point| {
+                        row[id] = 1;
+                        row[n] = @floatFromInt(if (axis == .x) point.x else point.y);
+                    },
+                    .offset_point => |offset_point| {
+                        // name = ref + delta  <=>  name - ref = delta
+                        row[id] = 1;
+                        row[ids.get(offset_point.ref).?] = -1;
+                        row[n] = @floatFromInt(if (axis == .x) offset_point.dx else offset_point.dy);
+                    },
+                    .halfway_point => |halfway_point| {
+                        // name = (a + b) / 2  <=>  2 * name - a - b = 0
+                        row[id] = 2;
+                        row[ids.get(halfway_point.a).?] = -1;
+                        row[ids.get(halfway_point.b).?] = -1;
+                        row[n] = 0;
+                    },
+                }
+                row_index += 1;
+            }
+        }
+        std.debug.assert(row_index == m);
+
+        // Gauss-Jordan elimination over the augmented matrix
+        var row: u16 = 0;
+        var col: u16 = 0;
+        while (row < m and col < n) {
+            // pick a pivot row for this column
+            const sel = for (row..m) |r| {
+                if (@abs(matrix[r * cols + col]) > 1e-9) {
+                    break r;
+                }
+            } else null;
+
+            if (sel == null) {
+                col += 1;
+                continue;
+            }
+
+            const s = sel.?;
+            if (s != row) {
+                for (col..cols) |c| std.mem.swap(f64, &matrix[row * cols + c], &matrix[s * cols + c]);
+            }
+
+            const piv = matrix[row * cols + col];
+            for (col..cols) |c| matrix[row * cols + c] /= piv;
+
+            // eliminate this column from all other rows
+            for (0..m) |r| {
+                if (r == row) continue;
+                const factor = matrix[r * cols + col];
+                if (@abs(factor) < 1e-9) continue;
+                for (col..cols) |c| matrix[r * cols + c] -= factor * matrix[row * cols + c];
+            }
+
+            row += 1;
+            col += 1;
+        }
+
+        // a variable is uniquely determined when a row reduces to a single
+        // nonzero coefficient: coeff * var = rhs
+        const out = try gpa.alloc(?f64, n);
+        @memset(out, null);
+        for (0..m) |r| {
+            var pivot_col: ?usize = null;
+            var count: usize = 0;
+            for (0..n) |c| {
+                if (@abs(matrix[r * cols + c]) > 1e-9) {
+                    pivot_col = c;
+                    count += 1;
+                    if (count > 1) break;
+                }
+            }
+            if (count == 1) {
+                const pc = pivot_col.?;
+                out[pc] = matrix[r * cols + n] / matrix[r * cols + pc];
+            }
+        }
+        return out;
     }
 };
 
@@ -204,8 +302,4 @@ test "part 1" {
     const expected: Point = .{ .x = 10185, .y = 13797 };
     const point = try guide.find(gpa, "SHOVEL");
     try std.testing.expectEqual(expected, point);
-}
-
-test "part 2" {
-    return error.SkipZigTest;
 }
