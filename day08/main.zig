@@ -22,10 +22,13 @@ pub fn main(init: std.process.Init) !void {
     var params: Params = try .initParse(gpa, &reader.interface);
     defer params.deinit(gpa);
 
-    const password = try generatePassword(gpa, params);
-    defer gpa.free(password);
+    const answer_p1 = try generatePassword(gpa, params);
+    defer gpa.free(answer_p1);
+    try stdout.print("Part 1: {s}\n", .{answer_p1});
 
-    try stdout.print("Part 1: {s}\n", .{password});
+    const answer_p2 = try generatePasswordStrong(gpa, params);
+    defer gpa.free(answer_p2);
+    try stdout.print("Part 2: {s}\n", .{answer_p2});
     try stdout.flush();
 }
 
@@ -82,6 +85,25 @@ fn generatePassword(gpa: Allocator, params: Params) ![]u8 {
     return gpa.dupe(u8, buffer[params.start - 1 ..]);
 }
 
+fn generatePasswordStrong(gpa: Allocator, params: Params) ![]u8 {
+    var buffer = try gpa.alloc(u8, params.len);
+    errdefer gpa.free(buffer);
+
+    const offset: u128 = 100_000_000_000_000; // 100 quadrillion
+    for (0..params.len) |i| {
+        var pos = offset + params.start + i;
+        while (pos > params.seed.len) {
+            const m = pos - params.seed.len;
+            var n = (std.math.sqrt(8 * m + 1) - 1) / 2;
+            while (n * (n + 1) / 2 < m) : (n += 1) {}
+            const k = m - n * (n - 1) / 2;
+            pos = 2 * n - k;
+        }
+        buffer[i] = params.seed[@intCast(pos - 1)];
+    }
+    return buffer;
+}
+
 test "part 1" {
     const gpa = std.testing.allocator;
     var reader: Reader = .fixed(example);
@@ -90,10 +112,16 @@ test "part 1" {
 
     const password = try generatePassword(gpa, params);
     defer gpa.free(password);
-    // std.debug.print("{s}\n", .{password});
     try std.testing.expectEqualSlices(u8, "dceacbed", password);
 }
 
 test "part 2" {
-    return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var reader: Reader = .fixed(example);
+    var params: Params = try .initParse(gpa, &reader);
+    defer params.deinit(gpa);
+
+    const password = try generatePasswordStrong(gpa, params);
+    defer gpa.free(password);
+    try std.testing.expectEqualSlices(u8, "edebcaac", password);
 }
